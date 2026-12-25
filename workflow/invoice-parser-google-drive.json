@@ -1,0 +1,673 @@
+{
+  "name": "Invoice Parser - Google Drive",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_INBOX_FOLDER_ID"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "91e91e84-bfbe-4099-916a-2774c039ae47",
+      "name": "Google Drive Trigger",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id.trim() }}",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "0de576c0-1e71-45e7-8091-d14b6674687c",
+      "name": "Download file",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        224,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d5a513ed-c967-46ff-9c08-38b4afb40446",
+              "leftValue": "={{ $json.mimeType }}",
+              "rightValue": "pdf",
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "4d75ee10-b9c4-4c1c-8c4a-e88aa3c80f8a",
+      "name": "Is PDF?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "document",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash-lite",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash Lite"
+        },
+        "text": "You are an invoice data extractor. Read this invoice carefully and extract the exact fields.\n\nReturn ONLY a valid raw JSON object (no markdown fences, no extra explanation):\n{\n  \"is_readable\": true,\n  \"vendor_name\": \"string or null\",\n  \"invoice_number\": \"string or null\",\n  \"invoice_date\": \"YYYY-MM-DD or null\",\n  \"due_date\": \"YYYY-MM-DD or null\",\n  \"currency\": \"3-letter code like PKR or USD, or null\",\n  \"subtotal\": 0,\n  \"tax\": 0,\n  \"total_amount\": 0,\n  \"line_items\": [\n    { \"description\": \"string\", \"amount\": 0 }\n  ]\n}\n\nRules:\n- Numbers must be plain numbers (no commas, no currency symbols).\n- Dates must be YYYY-MM-DD format.\n- If a field is missing or unreadable, set it to null.\n- If the file is NOT an invoice or is too blurry/unreadable, set \"is_readable\": false and all other fields to null.\n",
+        "inputType": "binary",
+        "options": {}
+      },
+      "id": "f91a0cbe-67b4-4ea4-bdd1-c1cce066ba57",
+      "name": "Extract PDF",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        672,
+        32
+      ],
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const allInputs = $input.all();\nconst allTriggers = $('Google Drive Trigger').all();\nconst results = [];\n\nfor (let i = 0; i < allInputs.length; i++) {\n  const item = allInputs[i].json;\n  const rawText =\n    item?.content?.parts?.[0]?.text ||\n    item?.text ||\n    item?.output ||\n    '';\n\n  const cleaned = String(rawText)\n    .replace(/```json\\s*/gi, '')\n    .replace(/```\\s*/g, '')\n    .trim();\n\n  // Match this item to its own original Drive file\n  const pairedIdx = allInputs[i].pairedItem?.item ?? i;\n  const triggerData = allTriggers[pairedIdx]?.json || allTriggers[i]?.json || {};\n  const fileId = (triggerData.id || '').trim();\n  const fileName = triggerData.name || '';\n  const fileLink = triggerData.webViewLink || `https://drive.google.com/file/d/${fileId}/view`;\n\n  let parsed = {};\n  const errors = [];\n\n  try {\n    parsed = JSON.parse(cleaned);\n  } catch (e) {\n    errors.push('Invalid JSON returned by Gemini');\n  }\n\n  if (parsed.is_readable !== true) {\n    errors.push('Document is unreadable or not an invoice');\n  }\n\n  const required = ['vendor_name', 'invoice_number', 'invoice_date', 'total_amount'];\n  for (const field of required) {\n    const val = parsed[field];\n    if (val === null || val === undefined || String(val).trim() === '') {\n      errors.push(`Missing required field: ${field}`);\n    }\n  }\n\n  const totalNum = Number(parsed.total_amount);\n  if (Number.isNaN(totalNum) || totalNum <= 0) {\n    errors.push('total_amount must be a valid positive number');\n  }\n\n  const dateRegex = /^\\d{4}-\\d{2}-\\d{2}$/;\n  if (parsed.invoice_date && !dateRegex.test(String(parsed.invoice_date))) {\n    errors.push('invoice_date is not in YYYY-MM-DD format');\n  } else if (parsed.invoice_date) {\n    const d = new Date(parsed.invoice_date);\n    if (Number.isNaN(d.getTime())) {\n      errors.push('invoice_date is not a valid calendar date');\n    }\n  }\n\n  results.push({\n    json: {\n      is_valid: errors.length === 0,\n      validation_errors: errors.join('; '),\n      vendor_name: parsed.vendor_name ?? '',\n      invoice_number: parsed.invoice_number ?? '',\n      invoice_date: parsed.invoice_date ?? '',\n      due_date: parsed.due_date ?? '',\n      currency: parsed.currency ?? '',\n      subtotal: parsed.subtotal ?? '',\n      tax: parsed.tax ?? '',\n      total_amount: Number.isNaN(totalNum) ? '' : totalNum,\n      line_items: parsed.line_items ?? [],\n      file_id: fileId,\n      file_name: fileName,\n      file_link: fileLink,\n    },\n    pairedItem: { item: i },\n  });\n}\n\nreturn results;\n"
+      },
+      "id": "bb79a206-448e-42ba-80eb-340bdca3f3be",
+      "name": "Validate Invoice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "f171730f-b0d1-4462-b6a3-550cd9555800",
+              "leftValue": "={{ $json.is_valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1e731a9d-60b2-4781-9a1e-c3b8f67fdc63",
+      "name": "Is Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1456,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "=Vendor_Name",
+              "lookupValue": "={{ $('Is Valid?').first().json.vendor_name }}"
+            },
+            {
+              "lookupColumn": "=Invoice_Number",
+              "lookupValue": "={{ $('Is Valid?').first().json.invoice_number }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5016d176-bd1d-42e5-a5f9-f7560e953e03",
+      "name": "Check Duplicate",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1680,
+        -112
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b9769008-4d92-459c-a255-cd65c9f26301",
+              "leftValue": "={{ $json.Invoice_Number || '' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "df2a2ad7-7466-452a-bf7f-db88cdc20e4e",
+      "name": "is Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1904,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "move",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $('Split in Batches').first().json.file_id }}",
+          "mode": "id"
+        },
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "YOUR_NEEDS_REVIEW_FOLDER_ID",
+          "mode": "id"
+        }
+      },
+      "id": "4c7d68c5-0271-4d11-826f-abbf26902307",
+      "name": "Move to Needs Review",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1456,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "your-email@example.com",
+        "subject": "=Invoice Needs Review: {{ $json.name }}",
+        "emailType": "text",
+        "message": "=An invoice could not be processed automatically and was moved to Needs Review.\n\nFile: {{ $json.name }}\nIssue: {{ $('Is Valid?').all(1)[0]?.json.validation_errors || 'Duplicate invoice' }}\nLink: https://drive.google.com/file/d/{{ $json.id }}/view\n",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "afa0d831-d1f3-4b04-9f88-d1569268d5f7",
+      "name": "Review Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.3,
+      "position": [
+        1648,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processed_At": "={{ $now.toISO() }}",
+            "Status": "Processed",
+            "Vendor_Name": "={{ $('Is Valid?').first().json.vendor_name }}",
+            "Invoice_Number": "={{ $('Is Valid?').first().json.invoice_number }}",
+            "Invoice_Date": "={{ $('Is Valid?').first().json.invoice_date }}",
+            "Due_Date": "={{ $('Is Valid?').first().json.due_date }}",
+            "Currency": "={{ $('Is Valid?').first().json.currency }}",
+            "Subtotal": "={{ $('Is Valid?').first().json.subtotal }}",
+            "Tax": "={{ $('Is Valid?').first().json.tax }}",
+            "Total_Amount": "={{ $('Is Valid?').first().json.total_amount }}",
+            "File_Link": "={{ $('Is Valid?').first().json.file_link }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processed_At",
+              "displayName": "Processed_At",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Vendor_Name",
+              "displayName": "Vendor_Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice_Number",
+              "displayName": "Invoice_Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice_Date",
+              "displayName": "Invoice_Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Due_Date",
+              "displayName": "Due_Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Currency",
+              "displayName": "Currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Subtotal",
+              "displayName": "Subtotal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Tax",
+              "displayName": "Tax",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Total_Amount",
+              "displayName": "Total_Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "File_Link",
+              "displayName": "File_Link",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "7147943e-c442-40d0-ac00-e835bdada972",
+      "name": "Save Invoice",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2192,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "move",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $('Is Valid?').first().json.file_id }}",
+          "mode": "id"
+        },
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "value": "YOUR_PROCESSED_FOLDER_ID",
+          "mode": "id"
+        }
+      },
+      "id": "eed48923-7a1c-4a7e-8e75-0aa8511a96ed",
+      "name": "Move to Processed",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        2400,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash-lite",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash Lite"
+        },
+        "text": "You are an invoice data extractor. Read this invoice carefully and extract the exact fields.\n\nReturn ONLY a valid raw JSON object (no markdown fences, no extra explanation):\n{\n  \"is_readable\": true,\n  \"vendor_name\": \"string or null\",\n  \"invoice_number\": \"string or null\",\n  \"invoice_date\": \"YYYY-MM-DD or null\",\n  \"due_date\": \"YYYY-MM-DD or null\",\n  \"currency\": \"3-letter code like PKR or USD, or null\",\n  \"subtotal\": 0,\n  \"tax\": 0,\n  \"total_amount\": 0,\n  \"line_items\": [\n    { \"description\": \"string\", \"amount\": 0 }\n  ]\n}\n\nRules:\n- Numbers must be plain numbers (no commas, no currency symbols).\n- Dates must be YYYY-MM-DD format.\n- If a field is missing or unreadable, set it to null.\n- If the file is NOT an invoice or is too blurry/unreadable, set \"is_readable\": false and all other fields to null.",
+        "inputType": "binary",
+        "options": {}
+      },
+      "id": "d03e96b9-35e4-42b2-9189-175609b5d2ff",
+      "name": "Extract Image",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        672,
+        256
+      ],
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1136,
+        144
+      ],
+      "id": "32edbd7b-7db4-4ecc-8a62-9108866e6320",
+      "name": "Split in Batches"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Google Drive Trigger": {
+      "main": [
+        [
+          {
+            "node": "Download file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download file": {
+      "main": [
+        [
+          {
+            "node": "Is PDF?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is PDF?": {
+      "main": [
+        [
+          {
+            "node": "Extract PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract Image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF": {
+      "main": [
+        [
+          {
+            "node": "Validate Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Invoice": {
+      "main": [
+        [
+          {
+            "node": "Split in Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Valid?": {
+      "main": [
+        [
+          {
+            "node": "Check Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Move to Needs Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Duplicate": {
+      "main": [
+        [
+          {
+            "node": "is Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "is Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Move to Needs Review",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move to Needs Review": {
+      "main": [
+        [
+          {
+            "node": "Review Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Invoice": {
+      "main": [
+        [
+          {
+            "node": "Move to Processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Image": {
+      "main": [
+        [
+          {
+            "node": "Validate Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split in Batches": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Split in Batches",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Is Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review Alert": {
+      "main": [
+        [
+          {
+            "node": "Split in Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move to Processed": {
+      "main": [
+        [
+          {
+            "node": "Split in Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}
