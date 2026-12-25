@@ -80,6 +80,8 @@ n8n, Google Drive, Google Sheets, Gmail, Google Gemini API
 
 **Zaki Zafar** ([@z4ki-zafar](https://github.com/z4ki-zafar)). I build n8n automations. Need something similar? [Fiverr](https://www.fiverr.com/mhammadzaki)
 
+- **Hire me on Fiverr:** [Check out my gig](https://www.fiverr.com/s/RVBYYEN)
+
 ## License
 
 MIT
